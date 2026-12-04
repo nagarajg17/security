@@ -11,7 +11,12 @@
 
 package org.opensearch.security.privileges;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.HashSet;
+import java.util.HexFormat;
+import java.util.List;
 import java.util.Set;
 
 import org.apache.logging.log4j.LogManager;
@@ -22,6 +27,12 @@ import org.opensearch.action.admin.indices.settings.get.GetSettingsRequest;
 import org.opensearch.action.get.GetRequest;
 import org.opensearch.action.search.SearchRequest;
 import org.opensearch.common.util.concurrent.ThreadContext;
+import org.opensearch.core.common.Strings;
+import org.opensearch.core.xcontent.MediaTypeRegistry;
+import org.opensearch.index.query.QueryBuilder;
+import org.opensearch.indices.TermsLookup;
+import org.opensearch.search.builder.SearchSourceBuilder;
+import org.opensearch.search.fetch.subphase.FetchSourceContext;
 import org.opensearch.security.support.ConfigConstants;
 
 /**
@@ -35,6 +46,12 @@ public class DocumentAllowList {
     private static final Logger log = LogManager.getLogger(DocumentAllowList.class);
 
     public static final String ANY_DOCUMENT_ID = "*";
+
+    /**
+     * Prefix of the ids of entries for terms lookups with a query. Such an entry allows only the search that a terms
+     * lookup with exactly this query, path and store flag issues, see {@link #queryLookupId(QueryBuilder, String, boolean)}.
+     */
+    static final String QUERY_LOOKUP_ID_PREFIX = "_query_lookup:";
 
     public static DocumentAllowList get(ThreadContext threadContext) {
         String header = threadContext.getHeader(ConfigConstants.OPENDISTRO_SECURITY_DOC_ALLOWLIST_HEADER);
@@ -59,23 +76,24 @@ public class DocumentAllowList {
         }
 
         // GetRequest: id-based TLQ resolves via GET; match exact (index, id) entry.
-        // SearchRequest: query-based TLQ resolves via SEARCH; match wildcard entry.
-        // GetSettingsRequest: query-based TLQ retrieves the index setting (during the fetch phase).
+        // SearchRequest: query-based TLQ resolves via SEARCH; match the entry of exactly this lookup, or a wildcard entry.
+        // GetSettingsRequest: query-based TLQ retrieves the index settings before the search.
         // Other request types (including writes) are never allowlisted.
         if (request instanceof GetRequest getRequest) {
-            if (documentAllowList.isAllowed(getRequest.index(), getRequest.id())) {
+            if (!isQueryLookupId(getRequest.id()) && documentAllowList.isAllowed(getRequest.index(), getRequest.id())) {
                 log.debug("Request {} is allowed by {}", request, documentAllowList);
                 return true;
             }
             return false;
         } else if (request instanceof SearchRequest searchRequest) {
-            if (isIndicesAllowlisted(documentAllowList, searchRequest.indices())) {
+            if (isIndicesAllowlisted(documentAllowList, searchRequest.indices()) || documentAllowList.isAllowedQueryLookup(searchRequest)) {
                 log.debug("Request {} is allowed by {}", request, documentAllowList);
                 return true;
             }
             return false;
         } else if (request instanceof GetSettingsRequest getSettingsRequest) {
-            if (isIndicesAllowlisted(documentAllowList, getSettingsRequest.indices())) {
+            if (isIndicesAllowlisted(documentAllowList, getSettingsRequest.indices())
+                || isIndicesWithQueryLookup(documentAllowList, getSettingsRequest.indices())) {
                 log.debug("Request {} is allowed by {}", request, documentAllowList);
                 return true;
             }
@@ -83,6 +101,35 @@ public class DocumentAllowList {
         }
 
         return false;
+    }
+
+    /**
+     * Returns true if the request is the search of a terms lookup with a query that is in the allow list in the thread
+     * context.
+     */
+    public static boolean isAllowedQueryLookup(ActionRequest request, ThreadContext threadContext) {
+        return request instanceof SearchRequest searchRequest && get(threadContext).isAllowedQueryLookup(searchRequest);
+    }
+
+    private boolean isAllowedQueryLookup(SearchRequest searchRequest) {
+        String[] indices = searchRequest.indices();
+        if (indices == null || indices.length != 1 || indices[0] == null) {
+            return false;
+        }
+        String id = queryLookupId(searchRequest);
+        return id != null && isAllowed(indices[0], id);
+    }
+
+    private static boolean isIndicesWithQueryLookup(DocumentAllowList documentAllowList, String[] indices) {
+        if (indices == null || indices.length == 0) {
+            return false;
+        }
+        for (String index : indices) {
+            if (index == null || !documentAllowList.isQueryLookupPresent(index)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     // allMatch semantics: at privilege-evaluation time, every index in the request must be
@@ -107,6 +154,13 @@ public class DocumentAllowList {
 
     public void add(String index, String id) {
         this.add(new Entry(index, id));
+    }
+
+    /**
+     * Adds an entry which allows the search that the given terms lookup with a query issues on the given index.
+     */
+    public void addQueryLookup(String index, TermsLookup termsLookup) {
+        this.add(index, queryLookupId(termsLookup.query(), termsLookup.path(), termsLookup.store()));
     }
 
     public void add(Entry entry) {
@@ -144,6 +198,60 @@ public class DocumentAllowList {
         }
 
         return false;
+    }
+
+    private boolean isQueryLookupPresent(String index) {
+        for (Entry entry : entries) {
+            if (entry.index.equals(index) && isQueryLookupId(entry.id)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static boolean isQueryLookupId(String id) {
+        return id != null && id.startsWith(QUERY_LOOKUP_ID_PREFIX);
+    }
+
+    /**
+     * Id of the entry for a terms lookup with a query. It covers the query, the path and the store flag, as these
+     * define what the search of the terms lookup reads.
+     */
+    static String queryLookupId(QueryBuilder query, String path, boolean store) {
+        String value = store + "\n" + path + "\n" + Strings.toString(MediaTypeRegistry.JSON, query);
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8));
+            return QUERY_LOOKUP_ID_PREFIX + HexFormat.of().formatHex(digest);
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    /**
+     * Id of the entry for the terms lookup that issued this search request, or null if the request does not have the
+     * form of the search of a terms lookup: a query and exactly one stored field or one source field.
+     */
+    static String queryLookupId(SearchRequest searchRequest) {
+        SearchSourceBuilder source = searchRequest.source();
+        if (source == null || source.query() == null) {
+            return null;
+        }
+        if (source.storedFields() != null) {
+            List<String> fieldNames = source.storedFields().fieldNames();
+            if (fieldNames == null || fieldNames.size() != 1 || source.fetchSource() != null) {
+                return null;
+            }
+            return queryLookupId(source.query(), fieldNames.get(0), true);
+        }
+        FetchSourceContext fetchSource = source.fetchSource();
+        if (fetchSource == null
+            || !fetchSource.fetchSource()
+            || fetchSource.includes().length != 1
+            || (fetchSource.excludes() != null && fetchSource.excludes().length != 0)) {
+            return null;
+        }
+        return queryLookupId(source.query(), fetchSource.includes()[0], false);
     }
 
     public boolean isEntryForIndexPresent(String index) {
