@@ -1396,7 +1396,15 @@ public class DlsFilterLevelActionHandlerTest {
                 assertThat(threadContext.getHeader(ConfigConstants.OPENDISTRO_SECURITY_FILTER_LEVEL_DLS_DONE), is("true"));
                 assertThat(threadContext.getHeader(ConfigConstants.OPENDISTRO_SECURITY_DLS_QUERY_FILTER_APPLIED), is((String) null));
                 DocumentAllowList allowlist = DocumentAllowList.get(threadContext);
-                assertThat(allowlist.isAllowed("lookup", queryLookup ? DocumentAllowList.ANY_DOCUMENT_ID : "alice"), is(true));
+                if (queryLookup) {
+                    assertThat(allowlist.isAllowed("lookup", DocumentAllowList.ANY_DOCUMENT_ID), is(false));
+                    SearchRequest lookupSearch = new SearchRequest("lookup").source(
+                        SearchSourceBuilder.searchSource().query(QueryBuilders.termQuery("user", "alice")).fetchSource("tenants", null)
+                    );
+                    assertThat(DocumentAllowList.isAllowedQueryLookup(lookupSearch, threadContext), is(true));
+                } else {
+                    assertThat(allowlist.isAllowed("lookup", "alice"), is(true));
+                }
                 assertThat(allowlist.isAllowed("unrelated", "alice"), is(false));
                 callback.set(invocation.getArgument(1));
                 childContext.set(threadContext.newRestorableContext(false));

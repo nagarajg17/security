@@ -234,6 +234,14 @@ public class DlsFlsValveImpl implements DlsFlsRequestValve {
             }
         }
 
+        if (DocumentAllowList.isAllowedQueryLookup(request, threadContext)) {
+            // The search of a terms lookup with a query which is part of a DLS query
+            if (threadContext.getHeader(ConfigConstants.OPENDISTRO_SECURITY_DLS_QUERY_LOOKUP_HEADER) != null) {
+                return true;
+            }
+            return DlsFilterLevelActionHandler.handleQueryLookup((SearchRequest) request, listener, nodeClient, threadContext);
+        }
+
         try {
             boolean hasDlsRestrictions = !config.getDocumentPrivileges().isUnrestricted(context, resolved);
             boolean hasFlsRestrictions = !config.getFieldPrivileges().isUnrestricted(context, resolved);
@@ -246,6 +254,21 @@ public class DlsFlsValveImpl implements DlsFlsRequestValve {
             if ((threadContext.getHeader(ConfigConstants.OPENDISTRO_SECURITY_FILTER_LEVEL_DLS_DONE) != null
                 || threadContext.getHeader(ConfigConstants.OPENDISTRO_SECURITY_DLS_QUERY_FILTER_APPLIED) != null)
                 && DlsFlsBaseContext.isCoveredByFilterLevelDls(context.getAction())) {
+                if (hasDlsRestrictions
+                    && request instanceof SearchRequest
+                    && !DlsFilterLevelActionHandler.isFilterLevelDlsRequest(request, threadContext)) {
+                    // A search request issued while a search request with filter-level DLS is processed, such as the search
+                    // of a terms lookup with a query. The DLS query of the other request does not cover it.
+                    log.debug("Applying filter-level DLS to a search request issued by another search request");
+                    return DlsFilterLevelActionHandler.handleNestedSearch(
+                        context,
+                        config.getDocumentPrivileges().getRestrictions(context, resolved.local().names(context.clusterState())),
+                        listener,
+                        clusterService,
+                        threadContext
+                    );
+                }
+
                 if (log.isDebugEnabled()) {
                     log.debug("DLS query handling is already done for this request");
                 }
