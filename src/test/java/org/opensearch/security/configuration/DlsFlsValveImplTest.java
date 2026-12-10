@@ -65,16 +65,19 @@ import org.opensearch.threadpool.ThreadPool;
 import org.opensearch.transport.client.Client;
 
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.sameInstance;
 import static org.junit.Assert.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 public class DlsFlsValveImplTest {
@@ -154,7 +157,10 @@ public class DlsFlsValveImplTest {
         PrivilegesEvaluationContext context = mock(PrivilegesEvaluationContext.class);
         OptionallyResolvedIndices resolved = mock(OptionallyResolvedIndices.class);
         when(context.getAction()).thenReturn("indices:data/read/search[phase/query]");
-        when(context.getRequest()).thenReturn(new SearchRequest());
+        SearchRequest request = new SearchRequest();
+        // The search request to which the filter-level DLS query was added
+        threadContext.putTransient(ConfigConstants.OPENDISTRO_SECURITY_FILTER_LEVEL_DLS_REQUEST, request);
+        when(context.getRequest()).thenReturn(request);
         when(context.getResolvedIndices()).thenReturn(resolved);
 
         DocumentPrivileges documentPrivileges = mock(DocumentPrivileges.class);
@@ -687,5 +693,74 @@ public class DlsFlsValveImplTest {
         assertThat(DlsFlsBaseContext.isCoveredByFilterLevelDls("indices:data/read/mget[shard][s]"), is(false));
         assertThat(DlsFlsBaseContext.isCoveredByFilterLevelDls("indices:data/read/mtv[shard]"), is(false));
         assertThat(DlsFlsBaseContext.isCoveredByFilterLevelDls(null), is(false));
+    }
+
+    @Test
+    public void otherSearchRequestWithFilterLevelDlsMarkerGetsDlsQuery() throws Exception {
+        ThreadContext threadContext = new ThreadContext(Settings.EMPTY);
+        threadContext.putHeader(ConfigConstants.OPENDISTRO_SECURITY_FILTER_LEVEL_DLS_DONE, "true");
+        threadContext.putTransient(ConfigConstants.OPENDISTRO_SECURITY_USER, new User("test-user"));
+        // The search request to which the filter-level DLS query was added is another request
+        threadContext.putTransient(ConfigConstants.OPENDISTRO_SECURITY_FILTER_LEVEL_DLS_REQUEST, new SearchRequest("other"));
+        ThreadPool threadPool = mock(ThreadPool.class);
+        when(threadPool.getThreadContext()).thenReturn(threadContext);
+
+        SearchRequest request = new SearchRequest("index").source(SearchSourceBuilder.searchSource().query(QueryBuilders.matchAllQuery()));
+        ResolvedIndices resolved = ResolvedIndices.of("index");
+        ClusterState clusterState = mock(ClusterState.class);
+        when(clusterState.metadata()).thenReturn(Metadata.builder().build());
+        PrivilegesEvaluationContext context = mock(PrivilegesEvaluationContext.class);
+        when(context.getAction()).thenReturn("indices:data/read/search");
+        when(context.getRequest()).thenReturn(request);
+        when(context.getResolvedIndices()).thenReturn(resolved);
+        when(context.clusterState()).thenReturn(clusterState);
+
+        QueryBuilder dlsQuery = QueryBuilders.termQuery("tenant", "allowed");
+        DocumentPrivileges.RenderedDlsQuery rule = mock(DocumentPrivileges.RenderedDlsQuery.class);
+        when(rule.getQueryBuilder()).thenReturn(dlsQuery);
+        DocumentPrivileges documentPrivileges = mock(DocumentPrivileges.class);
+        when(documentPrivileges.isUnrestricted(context, resolved)).thenReturn(false);
+        when(documentPrivileges.getRestrictions(eq(context), any())).thenReturn(
+            new IndexToRuleMap<>(ImmutableMap.of("index", new DlsRestriction(List.of(rule))))
+        );
+        FieldPrivileges fieldPrivileges = mock(FieldPrivileges.class);
+        when(fieldPrivileges.isUnrestricted(context, resolved)).thenReturn(true);
+        FieldMasking fieldMasking = mock(FieldMasking.class);
+        when(fieldMasking.isUnrestricted(context, resolved)).thenReturn(true);
+        DlsFlsProcessedConfig config = mock(DlsFlsProcessedConfig.class);
+        when(config.getDocumentPrivileges()).thenReturn(documentPrivileges);
+        when(config.getFieldPrivileges()).thenReturn(fieldPrivileges);
+        when(config.getFieldMasking()).thenReturn(fieldMasking);
+        DlsFlsBaseContext baseContext = mock(DlsFlsBaseContext.class);
+        when(baseContext.config()).thenReturn(config);
+
+        ClusterService clusterService = mock(ClusterService.class);
+        when(clusterService.state()).thenReturn(clusterState);
+        Client client = mock(Client.class);
+        @SuppressWarnings("unchecked")
+        OpensearchDynamicSetting<Boolean> resourceSharingEnabledSetting = mock(OpensearchDynamicSetting.class);
+        when(resourceSharingEnabledSetting.getDynamicSettingValue()).thenReturn(false);
+        DlsFlsValveImpl valve = new DlsFlsValveImpl(
+            Settings.EMPTY,
+            client,
+            clusterService,
+            NamedXContentRegistry.EMPTY,
+            threadPool,
+            baseContext,
+            mock(AdminDNs.class),
+            mock(ResourcePluginInfo.class),
+            resourceSharingEnabledSetting
+        );
+
+        @SuppressWarnings("unchecked")
+        ActionListener<Object> listener = mock(ActionListener.class);
+        assertThat(valve.invoke(context, listener), is(true));
+
+        verify(listener, never()).onFailure(any());
+        verifyNoInteractions(client);
+        assertThat(request.source().query(), instanceOf(BoolQueryBuilder.class));
+        BoolQueryBuilder query = (BoolQueryBuilder) request.source().query();
+        assertThat(query.must(), contains(QueryBuilders.matchAllQuery()));
+        assertThat(query.should(), contains(dlsQuery));
     }
 }

@@ -149,6 +149,90 @@ public class DlsFilterLevelActionHandler {
         ).handle();
     }
 
+    /**
+     * Returns true if the request is the search request to which this class added the filter-level DLS query.
+     */
+    static boolean isFilterLevelDlsRequest(ActionRequest request, ThreadContext threadContext) {
+        return request != null && threadContext.getTransient(ConfigConstants.OPENDISTRO_SECURITY_FILTER_LEVEL_DLS_REQUEST) == request;
+    }
+
+    /**
+     * Adds the DLS query to a search request which is issued while a search request with filter-level DLS is processed,
+     * such as the search of a terms lookup with a query. Unlike {@link #handle}, the request is not dispatched again,
+     * as the filter-level DLS header is already present.
+     *
+     * @return true if the request can be processed further, false if the listener was notified of a failure
+     */
+    static boolean handleNestedSearch(
+        PrivilegesEvaluationContext context,
+        IndexToRuleMap<DlsRestriction> dlsRestrictionMap,
+        ActionListener<?> listener,
+        ClusterService clusterService,
+        ThreadContext threadContext
+    ) {
+        if (!(context.getRequest() instanceof SearchRequest searchRequest)) {
+            listener.onFailure(new OpenSearchSecurityException("Unsupported request type for filter level DLS: " + context.getAction()));
+            return false;
+        }
+
+        DlsFilterLevelActionHandler handler = new DlsFilterLevelActionHandler(
+            context,
+            dlsRestrictionMap,
+            listener,
+            null,
+            clusterService,
+            null,
+            threadContext,
+            QueryHandling.FILTER_LEVEL
+        );
+
+        try {
+            if (!handler.modifyQuery()) {
+                return true;
+            }
+        } catch (Exception e) {
+            log.error("Unable to handle filter level DLS", e);
+            listener.onFailure(new OpenSearchSecurityException("Unable to handle filter level DLS", e));
+            return false;
+        }
+
+        SearchSourceBuilder searchSource = getOrCreateSearchSource(searchRequest);
+        if (searchSource.query() != null && ParentChildrenQueryDetector.hasParentOrChildQuery(searchSource.query())) {
+            listener.onFailure(new OpenSearchSecurityException("Unable to handle filter level DLS for parent or child queries"));
+            return false;
+        }
+
+        searchRequest.requestCache(Boolean.FALSE);
+        return tryApplyFilterLevelDls(searchSource, handler.filterLevelQueryBuilder, false, listener);
+    }
+
+    /**
+     * Executes the search of a terms lookup with a query that is part of a DLS query. The header added here marks only
+     * this search, so that its shards read the lookup index without the DLS and FLS restrictions of the user. Other
+     * searches of the lookup index in the same request are not marked.
+     *
+     * @return false, as the request is dispatched again
+     */
+    static boolean handleQueryLookup(
+        SearchRequest searchRequest,
+        ActionListener<?> listener,
+        Client nodeClient,
+        ThreadContext threadContext
+    ) {
+        @SuppressWarnings("unchecked")
+        ActionListener<SearchResponse> searchListener = new ContextPreservingActionListener<>(
+            threadContext.newRestorableContext(true),
+            (ActionListener<SearchResponse>) listener
+        );
+
+        try (StoredContext ignored = threadContext.newStoredContext(true)) {
+            threadContext.putHeader(ConfigConstants.OPENDISTRO_SECURITY_DLS_QUERY_LOOKUP_HEADER, searchRequest.indices()[0]);
+            nodeClient.search(searchRequest, searchListener);
+        }
+
+        return false;
+    }
+
     private final String action;
     private final ActionRequest request;
     private final ActionListener<?> listener;
@@ -278,6 +362,10 @@ public class DlsFilterLevelActionHandler {
         if (!tryApplyFilterLevelDls(searchSource, filterLevelQueryBuilder, queryHandling.injectIntoHybrid, listener)) {
             return false;
         }
+
+        // Other search requests issued while this one is processed, such as the search of a terms lookup with a query,
+        // are not covered by the DLS query added above.
+        threadContext.putTransient(ConfigConstants.OPENDISTRO_SECURITY_FILTER_LEVEL_DLS_REQUEST, searchRequest);
 
         nodeClient.search(searchRequest, new ActionListener<SearchResponse>() {
             @Override
@@ -869,7 +957,7 @@ public class DlsFilterLevelActionHandler {
                     if (lookupId != null) {
                         documentAllowlist.add(lookupIndex, lookupId);
                     } else {
-                        documentAllowlist.add(lookupIndex, DocumentAllowList.ANY_DOCUMENT_ID);
+                        documentAllowlist.addQueryLookup(lookupIndex, termsQueryBuilder.termsLookup());
                     }
                 }
             }
