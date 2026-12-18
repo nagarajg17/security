@@ -142,7 +142,14 @@ public class SecurityFlsDlsIndexSearcherWrapper extends SystemIndexSearcherWrapp
             DlsFlsProcessedConfig config = this.dlsFlsProcessedConfigSupplier.get();
             DlsRestriction dlsRestriction;
 
-            if (!this.dlsFlsBaseContext.isDlsDoneOnFilterLevel()) {
+            // The GET of a terms lookup document of a DLS rule of the user. The index is set by SecurityRequestHandler
+            // only for a GET that is covered by an exact entry of the document allow list.
+            boolean isLookupOfDlsRule = index.getName()
+                .equals(threadContext.getTransient(ConfigConstants.OPENDISTRO_SECURITY_DOC_ALLOWLIST_TRANSIENT));
+
+            String action = threadContext.getTransient(ConfigConstants.OPENDISTRO_SECURITY_ACTION_NAME);
+
+            if (!this.dlsFlsBaseContext.isDlsDoneOnFilterLevelFor(action) && !isLookupOfDlsRule) {
                 dlsRestriction = config.getDocumentPrivileges().getRestriction(privilegesEvaluationContext, index.getName());
             } else {
                 dlsRestriction = DlsRestriction.NONE;
@@ -175,8 +182,7 @@ public class SecurityFlsDlsIndexSearcherWrapper extends SystemIndexSearcherWrapp
                 }
 
                 // A lookup document grants access only to its internal GET, not to searches of the same index.
-                if ((documentAllowList.isAllowed(index.getName(), DocumentAllowList.ANY_DOCUMENT_ID)
-                    || index.getName().equals(threadContext.getTransient(ConfigConstants.OPENDISTRO_SECURITY_DOC_ALLOWLIST_TRANSIENT)))
+                if ((documentAllowList.isAllowed(index.getName(), DocumentAllowList.ANY_DOCUMENT_ID) || isLookupOfDlsRule)
                     && (!flsRule.isAllowAll() || !fmRule.isAllowAll())) {
                     log.debug("Lifting FLS/FM for {} due to present document allowlist", index.getName());
                     flsRule = FieldPrivileges.FlsRule.ALLOW_ALL;
